@@ -246,6 +246,23 @@ def main():
                                              words='[{"word": "z", "on": true}]')
     assert out_str[2] == "z"
 
+    # package surface: __init__ must actually export the node (a later empty
+    # NODE_CLASS_MAPPINGS assignment silently killed the registration once)
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "autolora_pkg", os.path.join(REPO, "__init__.py"),
+        submodule_search_locations=[REPO])
+    pkg = importlib.util.module_from_spec(spec)
+    sys.modules["autolora_pkg"] = pkg
+    spec.loader.exec_module(pkg)
+    assert "AutoLoRA Trigger Words" in pkg.NODE_CLASS_MAPPINGS
+    # identity would fail: the package re-imports auto_lora_loader under its
+    # own name, so compare the class surface instead of the object
+    cls = pkg.NODE_CLASS_MAPPINGS["AutoLoRA Trigger Words"]
+    assert cls.__name__ == "AutoLoRAFilter" and cls.FUNCTION == "passthrough"
+    assert "AutoLoRA Trigger Words" in pkg.NODE_DISPLAY_NAME_MAPPINGS
+
     print("ALL ASSERTIONS PASSED")
 
 

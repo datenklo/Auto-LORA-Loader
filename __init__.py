@@ -18,8 +18,4 @@ NODE_DISPLAY_NAME_MAPPINGS = {
 # Frontend extension that mirrors applied fills into the node widgets.
 WEB_DIRECTORY = "./web"
 
-# No nodes; empty mappings keep the ComfyUI loader quiet about the package.
-NODE_CLASS_MAPPINGS = {}
-NODE_DISPLAY_NAME_MAPPINGS = {}
-
 __all__ = ["WEB_DIRECTORY", "NODE_CLASS_MAPPINGS", "NODE_DISPLAY_NAME_MAPPINGS"]
