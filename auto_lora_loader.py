@@ -241,12 +241,20 @@ def _find_prompt_text(graph, node_id):
                 texts.append(value)
 
     consumers = set()
-    for nid, node in graph.items():
-        for name, value in (node.get("inputs") or {}).items():
-            src = _link(value)
-            if src and src[0] == str(node_id):
-                consumers.add(nid)
-                break
+    pending = [str(node_id)]
+    visited = {str(node_id)}
+    while pending:  # transitive: filter nodes may sit between loader and sampler
+        cur = pending.pop()
+        for nid, node in graph.items():
+            if nid in visited:
+                continue
+            for value in (node.get("inputs") or {}).values():
+                src = _link(value)
+                if src and src[0] == cur:
+                    visited.add(nid)
+                    consumers.add(nid)
+                    pending.append(nid)
+                    break
     for nid in consumers:
         inputs = graph[nid].get("inputs") or {}
         for name, value in inputs.items():
@@ -303,17 +311,17 @@ def _iter_loras():
                 yield rel, words, _base_family(base), _popularity(payloads)
 
 
-def _match_loras(graph, node_id):
-    """[(widget_name, hits, score)] for the best LoRA of each trigger word.
+def _match_words(graph, node_id):
+    """(best_for_word, scores) for one loader node.
 
-    A trigger word can be covered by many LoRAs - only the most popular one
-    wins that word (mirrors how CivitAI presents the top hit for a search).
-    A LoRA covering several words still outranks single-word loRAs at the
-    top level: sorting is by hit count, then popularity, then name.
+    best_for_word maps each trigger word found in the prompt to the most
+    popular LoRA covering it (score, rel_path) - mirroring how CivitAI
+    presents the top hit for a search. scores maps rel -> popularity.
+    Empty dicts when no prompt text is reachable.
     """
     text = (_find_prompt_text(graph, node_id) or "").lower()
     if not text:
-        return []
+        return {}, {}
     source = _find_source_model(graph, node_id)
     family = None
     if source:
@@ -341,7 +349,11 @@ def _match_loras(graph, node_id):
             prev = best_for_word.get(word)
             if prev is None or (score, -len(rel)) > (prev[0], -len(prev[1])):
                 best_for_word[word] = (score, rel)
+    return best_for_word, scores
 
+
+def _entries_from_words(best_for_word, scores):
+    """[(widget_name, hits, score)] sorted by hit count, popularity, name."""
     per_rel_hits = {}
     for word, (score, rel) in best_for_word.items():
         per_rel_hits[rel] = per_rel_hits.get(rel, 0) + 1
@@ -378,15 +390,53 @@ def _fills_for_class(class_type):
     return has_loras, has_syntax
 
 
+FILTER_CLASS = "AutoLoRA Trigger Words"
+
+
+def _filter_nodes_for(graph, loader_id):
+    """Node ids of trigger-word filter nodes whose model input is this loader."""
+    out = []
+    for nid, node in graph.items():
+        if node.get("class_type") != FILTER_CLASS:
+            continue
+        src = _link((node.get("inputs") or {}).get("model"))
+        if src and src[0] == str(loader_id):
+            out.append(nid)
+    return out
+
+
+def _word_view(best_for_word, scores, fids, graph):
+    """Widget list for the filter nodes; keeps the user's on/off state.
+
+    A word that is switched off stays in the list (marked off) as long as it
+    still matches, so the user can switch it back on. Words that stopped
+    matching disappear from the list.
+    """
+    old_on = {}
+    for fid in fids:
+        for item in (graph[fid].get("inputs") or {}).get("words") or []:
+            if isinstance(item, dict) and item.get("word"):
+                key = str(item["word"])
+                old_on[key] = old_on.get(key, True) and bool(item.get("on", True))
+    view = [{"word": w, "lora": _widget_name(rel), "on": old_on.get(w, True)}
+            for w, (_score, rel) in best_for_word.items()]
+    view.sort(key=lambda d: (d["lora"], d["word"]))
+    return view, old_on
+
+
 def fill_lora_manager_nodes(graph):
     """Fill Manager loader nodes in a queued prompt graph, in place.
 
-    Returns {node_id: [entries]} for the nodes that were filled. Rules:
+    Returns {node_id: applied_value} for nodes that were written - loader
+    nodes carry their LoRA entry list, trigger-word filter nodes their word
+    list. Rules:
       - the list is replaced only when triggers matched - without matches a
         user-configured list survives;
       - strengths of same-name entries from the previous list are preserved,
         so tuned strengths survive repeated queues;
-      - linked inputs are never touched - wiring wins over auto-fill.
+      - linked inputs are never touched - wiring wins over auto-fill;
+      - words switched off in a "AutoLoRA Trigger Words" node attached to the
+        loader are dropped from the fill (all off -> empty list, by intent).
     """
     fills = {}
     for nid, node in graph.items():
@@ -400,9 +450,18 @@ def fill_lora_manager_nodes(graph):
         if not (need_loras or need_syntax):
             continue
 
-        matches = _match_loras(graph, nid)
-        if not matches:
+        best_for_word, scores = _match_words(graph, nid)
+        if not best_for_word:
             continue
+
+        fids = _filter_nodes_for(graph, nid)
+        if fids:
+            view, old_on = _word_view(best_for_word, scores, fids, graph)
+            active = {w: v for w, v in best_for_word.items()
+                      if old_on.get(w, True)}
+        else:
+            view, active = [], best_for_word
+        matches = _entries_from_words(active, scores)
 
         old_strengths = {}
         old = inputs.get("loras")
@@ -432,9 +491,51 @@ def fill_lora_manager_nodes(graph):
             inputs["lora_syntax"] = " ".join(
                 "<lora:%s:%s>" % (n, old_strengths.get(n, (1.0, 1.0))[0]) for n in names)
         fills[nid] = entries
-        LOG.info("[AutoLoRA] filled node %s (%s) with %s", nid,
-                 node.get("class_type", "?"), names)
+        dropped = sorted(item["word"] for item in view if not item["on"])
+        LOG.info("[AutoLoRA] filled node %s (%s) with %s%s", nid,
+                 node.get("class_type", "?"), names,
+                 " (dropped: %s)" % ", ".join(dropped) if dropped else "")
+        for fid in fids:
+            graph[fid].setdefault("inputs", {})["words"] = view
+            fills[fid] = view
     return fills
+
+
+# ---------------------------------------------------------------- node
+
+class AutoLoRAFilter:
+    """Shows the trigger words the auto-fill detected for a LoRA loader.
+
+    Wire its model input to the loader it belongs to (optionally in-line
+    between loader and sampler - model/clip pass through untouched). The
+    words widget is filled at queue time by the middleware; click a word in
+    the widget to switch it off, and its LoRA is dropped from the next fill.
+    """
+
+    CATEGORY = "Auto LoRA Loader"
+    DESCRIPTION = ("Lists the trigger words the auto-fill matched for the "
+                   "LoRA loader its model input comes from. Click a word to "
+                   "toggle it off - its LoRA is left out of the next queue.")
+    RETURN_TYPES = ("MODEL", "CLIP", "STRING")
+    RETURN_NAMES = ("model", "clip", "trigger_words")
+    FUNCTION = "passthrough"
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {"model": ("MODEL",)},
+                "optional": {"clip": ("CLIP",),
+                             "words": ("AUTOLORA_WORDS", {"default": []})}}
+
+    def passthrough(self, model, clip=None, words=None):
+        if isinstance(words, str):  # tolerate a JSON-stringified widget
+            try:
+                words = json.loads(words)
+            except Exception:
+                words = []
+        active = [str(item["word"]) for item in (words or [])
+                  if isinstance(item, dict) and item.get("word")
+                  and item.get("on", True)]
+        return (model, clip, ", ".join(active))
 
 
 # ---------------------------------------------------------------- server

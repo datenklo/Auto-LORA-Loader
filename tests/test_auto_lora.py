@@ -187,6 +187,65 @@ def main():
     assert m._popularity(payloads) == 9000 + 40000 + 1200
     assert m._popularity([{}]) == 0
 
+    # filter node: attached to the loader, words already switched off in a
+    # previous queue -> those words' LoRAs are dropped from the fill
+    g6 = make_graph()
+    g6["10"]["inputs"]["model"] = ["14", 0]      # filter sits in the data path
+    g6["10"]["inputs"]["clip"] = ["14", 1]
+    g6["14"] = {"class_type": "AutoLoRA Trigger Words", "inputs": {
+        "model": ["9", 0],
+        "words": [
+            {"word": "astral", "lora": "styles/style_b", "on": False},
+            {"word": "cinematic", "lora": "styles/style_b", "on": False},
+            {"word": "old money", "lora": "styles/style_b", "on": False},
+            {"word": "lunaria", "lora": "unknown_hdr", "on": True},
+        ]}}
+    fills6 = m.fill_lora_manager_nodes(g6)
+    assert [e["name"] for e in fills6["9"]] == ["unknown_hdr"], fills6["9"]
+    assert g6["14"]["inputs"]["words"] == [
+        {"word": "astral", "lora": "styles/style_b", "on": False},
+        {"word": "cinematic", "lora": "styles/style_b", "on": False},
+        {"word": "old money", "lora": "styles/style_b", "on": False},
+        {"word": "lunaria", "lora": "unknown_hdr", "on": True},
+    ], g6["14"]["inputs"]["words"]
+    assert fills6["14"] == g6["14"]["inputs"]["words"]
+
+    # partial toggling: only astral off -> style_b stays (via cinematic/old money),
+    # the view lists all matched words with astral marked off
+    g7 = make_graph()
+    g7["14"] = {"class_type": "AutoLoRA Trigger Words", "inputs": {
+        "model": ["9", 0],
+        "words": [{"word": "astral", "lora": "styles/style_a", "on": False}]}}
+    fills7 = m.fill_lora_manager_nodes(g7)
+    assert [e["name"] for e in fills7["9"]] == ["styles/style_b", "unknown_hdr"]
+    view7 = {w["word"]: w for w in fills7["14"]}
+    assert set(view7) == {"astral", "cinematic", "old money", "lunaria"}
+    assert view7["astral"]["on"] is False
+    assert view7["cinematic"]["on"] is True
+    # the reported lora is the current winner, not the stale one from the widget
+    assert view7["astral"]["lora"] == "styles/style_b", view7["astral"]
+
+    # filter not linked to the loader -> ignored entirely
+    g8 = make_graph()
+    g8["14"] = {"class_type": "AutoLoRA Trigger Words", "inputs": {"words": [
+        {"word": "astral", "lora": "x", "on": False},
+        {"word": "cinematic", "lora": "x", "on": False},
+        {"word": "old money", "lora": "x", "on": False}]}}
+    fills8 = m.fill_lora_manager_nodes(g8)
+    assert [e["name"] for e in fills8["9"]] == ["styles/style_b", "unknown_hdr"]
+    assert "14" not in fills8
+
+    # node itself: model/clip pass through, active words joined for output
+    model_obj, clip_obj = object(), object()
+    out = m.AutoLoRAFilter().passthrough(model_obj, clip_obj,
+                                         [{"word": "a", "on": True},
+                                          {"word": "b", "on": False},
+                                          {"word": "c"}])
+    assert out == (model_obj, clip_obj, "a, c"), out
+    out_str = m.AutoLoRAFilter().passthrough(model_obj,
+                                             words='[{"word": "z", "on": true}]')
+    assert out_str[2] == "z"
+
     print("ALL ASSERTIONS PASSED")
 
 

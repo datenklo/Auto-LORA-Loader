@@ -31,6 +31,24 @@ stay intact.
    back into the widgets after the run starts, so the graph visibly shows
    what was used.
 
+### The `AutoLoRA Trigger Words` node
+
+Optional, and the only node this plugin registers. Wire its `model` input to
+a Manager loader (in-line between loader and sampler, or as a side branch —
+`model`/`clip` pass through untouched, it also outputs the active words as a
+string).
+
+- At every queue, the middleware writes the trigger words it matched into
+  the node's clickable word list: `word → winning LoRA`, one row each.
+- Click a row to switch the word off; on the next queue that word's LoRA is
+  left out of the loader fill. Off words stay listed (grey, struck) while
+  they still match, so you can switch them back on. Words that stop matching
+  disappear.
+- If a word's LoRA is switched off but another matching LoRA exists for a
+  different word, that other LoRA still loads — the exclusion is per word,
+  not per LoRA. Switch everything off and the loader genuinely gets an empty
+  list; that is taken as intent, not as "no match".
+
 ### Which nodes are filled
 
 Target nodes are detected **by capability, not by type name**: the node's
