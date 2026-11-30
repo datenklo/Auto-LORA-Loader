@@ -452,8 +452,8 @@ def _remember(prompt_id, fills):
 
 async def auto_fill_middleware(request, handler):
     """Rewrite POST /prompt so Manager loader nodes arrive pre-filled."""
-    if request.method == "POST" and request.path.rstrip("/").endswith("/prompt"):
-        try:
+    try:
+        if request.method == "POST" and request.path.rstrip("/").endswith("/prompt"):
             body = await request.json()
             graph = body.get("prompt") if isinstance(body, dict) else None
             if isinstance(graph, dict):
@@ -461,8 +461,8 @@ async def auto_fill_middleware(request, handler):
                 if fills:
                     _remember(str(body.get("prompt_id") or ""), fills)
                     request._read_bytes = json.dumps(body).encode("utf-8")
-        except Exception as exc:  # never break queueing over auto-fill
-            LOG.warning("[AutoLoRA] auto-fill skipped: %s", exc)
+    except Exception as exc:  # never break queueing over auto-fill
+        LOG.warning("[AutoLoRA] auto-fill skipped: %s", exc)
     return await handler(request)
 
 
@@ -493,7 +493,10 @@ def _install():
         LOG.warning("[AutoLoRA] server app not available, auto-fill disabled")
         return
     try:
-        app.middlewares.append(auto_fill_middleware)
+        # aiohttp only treats the function as a (request, handler) middleware
+        # when it carries the web.middleware marker - undecorated it is called
+        # as an old-style factory with (app, handler) and breaks every request.
+        app.middlewares.append(web.middleware(auto_fill_middleware))
         for prefix in ("/auto_lora", "/api/auto_lora"):
             app.router.add_get(prefix + "/state", _state_handler)
         LOG.info("[AutoLoRA] auto-fill middleware installed")
