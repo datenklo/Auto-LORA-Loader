@@ -1,81 +1,105 @@
 # Auto LoRA Loader
 
-A minimal ComfyUI custom node that loads LoRAs **by itself**: it reads the
-positive prompt, finds LoRA trigger words inside it, and applies the matching
-LoRAs - filtered to the base model actually loaded in the workflow.
-
-Trigger words and base models come from the metadata that
+A minimal ComfyUI plugin that scans your **positive prompt** for LoRA trigger
+words and **automatically fills the Lora Manager nodes** in the queued
+workflow with the matching LoRAs — filtered by base model and ranked by
+CivitAI popularity. The plugin never loads LoRAs itself; the
 [ComfyUI-LoRA-Manager](https://github.com/willmiao/ComfyUI-Lora-Manager)
-maintains. This plugin **reads LoRA Manager's files, it does not import its
-code** - so it stays working across LoRA Manager updates.
+nodes keep doing that, so their strengths, stacks and trigger-word features
+stay intact.
 
-## How it works
+## What it does
 
-1. **Prompt** - the node locates the positive conditioning chain that consumes
-   its output and reads the prompt text from the graph. No wiring needed
-   (an explicit `prompt` input can override this).
-2. **Trigger words** - for every `.safetensors` LoRA under `models/loras`,
-   trigger words are resolved in this order:
-   | Source | File | Key |
-   |---|---|---|
-   | LoRA Manager sidecar (primary) | `<model>.metadata.json` | `civitai.trainedWords` |
-   | CivitAI helper | `<model>.civitai.info` | `trainedWords` |
-   | Safetensors header | inside the file | `trained_words`, `ss_datasets.class_tokens`, rarest `ss_tag_frequency` tags |
-3. **Base model** - the node walks the `model` input upstream to the
-   checkpoint/diffusion loader, resolves its base model (same metadata
-   sources, key `base_model` / `baseModel` / `modelspec.architecture`), and
-   only loads LoRAs of a compatible family. SDXL, Pony and Illustrious form
-   one family. If the base model of a LoRA is unknown it is tried anyway and
-   skipped with a log warning when loading fails.
-4. LoRAs are ranked by number of matched trigger words, capped by `max_loras`,
-   and loaded through ComfyUI's own `Load LoRA` implementation.
+1. When a prompt is queued (`POST /prompt` — UI, API or workflow JSON), an
+   aiohttp middleware inspects the queued graph.
+2. For every LoRA node that **applies** LoRAs (see below), it follows the
+   conditioning chain backwards to collect the positive prompt text and walks
+   the model chain to identify the base model.
+3. It scans every LoRA in `comfyui/models/loras/` for trigger words (see
+   *Metadata sources*) and keeps only LoRAs compatible with the base model
+   family (Pony/Illustrious count as SDXL, etc.).
+4. **Best per trigger word:** if several LoRAs share a trigger word, only the
+   most popular one is used — scored from the CivitAI counters stored in the
+   Manager's metadata (`favCount` + `downloadCount` + `imgCount`). This
+   mirrors what the Manager's search suggests when you type: the top hit for
+   the word wins. LoRAs without stats are still used when they are the only
+   match.
+5. The node's `loras` list widget is filled with
+   `[{name, strength, clipStrength, active, ...}]`, or its `lora_syntax`
+   input with `<lora:name:strength>` strings — exactly the formats the
+   Manager nodes parse. A small frontend extension mirrors the applied fills
+   back into the widgets after the run starts, so the graph visibly shows
+   what was used.
+
+### Which nodes are filled
+
+Target nodes are detected **by capability, not by type name**: the node's
+class must return `MODEL` and declare a `loras` or `lora_syntax` input.
+
+- Filled: `Lora Loader (LoraManager)` (`loras` list),
+  `LoRA Text Loader (LoraManager)` (`lora_syntax`), and any future class with
+  the same shape.
+- Skipped on purpose: stackers, cyclers and pools (`LORA_STACK` /
+  `POOL_CONFIG` outputs) — filling those would apply LoRAs twice through the
+  loader they feed.
+
+### Guard rails
+
+- A `lora_syntax` input that is **linked** to another node is never
+  overwritten — wiring wins over auto-fill.
+- Your tuned strengths survive: entries with the same name keep their
+  previous `strength`/`clipStrength` across repeated queues.
+- No trigger match → the node's existing configuration is left untouched.
+- The middleware never breaks queueing: on any internal error the prompt
+  passes through unmodified (a warning is logged).
+
+## Metadata sources
+
+Trigger words and base models are read from the artifacts ComfyUI-LoRA-Manager
+maintains — no Manager code is imported, so this survives Manager updates:
+
+| Source | File | Keys |
+|---|---|---|
+| Manager sidecar | `<model>.safetensors.metadata.json` | `civitai.trainedWords`, `base_model`, `civitai.model.stats` |
+| CivitAI download info | `<model>.civitai.info` | `trainedWords`, `baseModel`, counters |
+| safetensors header | inside the model file | `trained_words`, `ss_datasets.class_tokens`, rarest `ss_tag_frequency` word, `modelspec.architecture` |
+
+Base model names are normalised to architecture families
+(`sdxl`/`pony`/`illustrious` → SDXL, `flux1` → Flux, `sd_1.5` → SD 1.5, ...).
+A LoRA with an unknown or missing base model is treated as compatible.
 
 ## Install
 
 ```
 cd ComfyUI/custom_nodes
 git clone https://github.com/datenklo/Auto-LORA-Loader.git
+# restart ComfyUI
 ```
 
-Restart ComfyUI. No Python dependencies beyond ComfyUI itself.
-
-## Usage
-
-Insert **Auto LoRA Loader** between your checkpoint loader and the sampler:
-
-```
-Load Checkpoint ──model──► Auto LoRA Loader ──model──► KSampler
-        │                        ▲  (reads the positive prompt from the graph)
-        └──clip──► CLIPTextEncode┘
-```
-
-- `strength` - model & CLIP strength applied to every auto-loaded LoRA.
-- `max_loras` - safety cap for how many LoRAs may be applied.
-- `prompt` - optional; if set, this text is scanned instead of the graph's
-  positive prompt.
-- Outputs `loaded_loras` (`<lora:name:strength>` syntax, readable by other
-  nodes) and `trigger_words` (the words that actually matched) make each run
-  auditable.
-
-## Requirements & limits
-
-- ComfyUI-LoRA-Manager is **recommended, not required**: LoRAs without
-  sidecars fall back to `.civitai.info` / safetensors header metadata.
-- Sidecars must sit next to the model file (LoRA Manager's default), not in a
-  centralized metadata directory.
-- Trigger matching is case-insensitive; single words match on word
-  boundaries, multi-word triggers match as phrases.
-- Checkpoints in `.ckpt` form have no readable header; their base model is
-  inferred from the filename.
+Requires ComfyUI-LoRA-Manager to be installed (its nodes are the ones being
+filled). Watch the console for `[AutoLoRA] auto-fill middleware installed`
+and `[AutoLoRA] filled node <id> (<class>) with [...]` on every queue.
 
 ## Test
 
-No test framework needed - the fake ComfyUI environment is simulated inline:
+The test simulates the ComfyUI environment inline (temp LoRA library with
+sidecars, stub `folder_paths`/`nodes`, API-format graph) — no ComfyUI install
+needed:
 
 ```
 python tests/test_auto_lora.py
 ```
 
+## Limitations
+
+- The middleware hooks `POST /prompt` through ComfyUI's internal aiohttp app
+  (`server.PromptServer`). That is not a public API; if an update moves it,
+  the plugin logs a warning and stays inert rather than breaking anything.
+- Popularity scores are only as fresh as the Manager's cached metadata —
+  refresh entries in the Manager to update CivitAI counters.
+- Not yet verified against a live ComfyUI + Lora Manager instance; the
+  inline test covers the graph logic only.
+
 ## License
 
-MIT - see [LICENSE](LICENSE).
+MIT

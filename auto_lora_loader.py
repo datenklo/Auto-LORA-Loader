@@ -1,12 +1,38 @@
-"""Auto LoRA Loader - a minimal ComfyUI custom node.
+"""Auto LoRA Loader - a minimal ComfyUI plugin.
 
-Scans the positive prompt for LoRA trigger words and loads every LoRA whose
-trigger words appear in it. Trigger words and base model are taken from the
-metadata maintained by ComfyUI-LoRA-Manager: the sidecar
-``<model>.metadata.json`` (keys ``civitai.trainedWords`` and ``base_model``).
-Fallbacks for unmanaged LoRAs: ``<model>.civitai.info``, then the safetensors
-header (``trained_words``, ``ss_datasets.class_tokens``, rarest
-``ss_tag_frequency`` word, ``modelspec.architecture``/``ss_base_model_version``).
+Scans the positive prompt for LoRA trigger words and automatically FILLS the
+LoRA widgets of Lora Manager nodes in the queued workflow. The plugin does not
+load LoRAs itself - the Manager nodes do that, keeping their strengths, stack
+and trigger-word features intact:
+
+  - "Lora Loader (LoraManager)" gets its ``loras`` widget list filled.
+    (Verified in the Manager source: that node reads the list widget; its
+    text widget is a search box and is discarded at runtime.)
+  - Nodes with a ``lora_syntax`` input (e.g. "LoRA Text Loader (LoraManager)")
+    get the syntax string ``<lora:name:strength> ...`` when the input is not
+    already linked.
+
+Target nodes are detected by capability, not by hard-coded type names: a node
+is filled when its class declares a ``loras`` or ``lora_syntax`` input AND its
+outputs contain MODEL. Stackers, cyclers and pools (LORA_STACK / POOL_CONFIG
+outputs) are deliberately skipped - filling those would apply LoRAs twice.
+
+Selection: when several LoRAs share a trigger word, only the most popular one
+is filled per word - popularity is scored from the CivitAI stats the Manager
+stores (favCount + downloadCount + imgCount from the sidecar ``civitai``
+block or ``<model>.civitai.info``). LoRAs without stats lose against LoRAs
+with stats but are still used when they are the only match for a word.
+
+Mechanism: an aiohttp middleware on POST /prompt rewrites the queued graph
+before execution; a small frontend extension mirrors the result into the
+widgets so the graph visibly shows what was applied.
+
+Trigger words and base models come from the metadata maintained by
+ComfyUI-LoRA-Manager: the sidecar ``<model>.metadata.json`` (keys
+``civitai.trainedWords`` and ``base_model``). Fallbacks for unmanaged LoRAs:
+``<model>.civitai.info``, then the safetensors header (``trained_words``,
+``ss_datasets.class_tokens``, rarest ``ss_tag_frequency`` word,
+``modelspec.architecture``/``ss_base_model_version``).
 
 No LoRA Manager code is imported - only its on-disk artifacts are read, so
 the plugin keeps working across LoRA Manager versions.
@@ -17,12 +43,22 @@ import logging
 import os
 import re
 import struct
+from collections import OrderedDict
+
+import folder_paths
+import nodes as comfy_nodes
 
 LOG = logging.getLogger("AutoLoRA")
 
 LORA_EXTS = (".safetensors", ".ckpt", ".pt", ".bin")
 SIDECAR_SUFFIX = ".metadata.json"
 CIVITAI_INFO_SUFFIX = ".civitai.info"
+
+#: number of recent prompt_ids for which applied fills are remembered (UI mirror)
+_STATE_MAX = 8
+
+#: CivitAI stat keys used for the popularity score
+_POP_KEYS = ("favCount", "downloadCount", "imgCount", "ratingCount")
 
 # Base model names (LoRA Manager / CivitAI / safetensors header) mapped to
 # architecture families. Pony and Illustrious are SDXL-architecture derived
@@ -86,7 +122,12 @@ def _read_safetensors_header(path):
 
 
 def _lora_metadata(path):
-    """Merge trigger words + base model from sidecar, civitai.info, header."""
+    """Trigger words, base model and popularity stats from sidecar/info/header.
+
+    Returns (words, base_model_raw, civitai_payloads) where civitai_payloads
+    is a list of dicts to scan for CivitAI counters (sidecar ``civitai``
+    block and the ``.civitai.info`` file).
+    """
     sidecar = _read_json(os.path.splitext(path)[0] + SIDECAR_SUFFIX)
     info = _read_json(os.path.splitext(path)[0] + CIVITAI_INFO_SUFFIX)
     header = _read_safetensors_header(path)
@@ -107,7 +148,8 @@ def _lora_metadata(path):
 
     if not words:
         words = _words_from_header(header)
-    return [str(w) for w in words if str(w).strip()], base
+    payloads = [p for p in (sidecar.get("civitai"), info) if isinstance(p, dict)]
+    return [str(w) for w in words if str(w).strip()], base, payloads
 
 
 def _words_from_header(header):
@@ -136,6 +178,22 @@ def _words_from_header(header):
     return list(dict.fromkeys(words))
 
 
+def _popularity(payloads):
+    """Sum of CivitAI counters found in the metadata payloads (0 if none)."""
+    seen = {}
+    for payload in payloads:
+        model = payload.get("model") if isinstance(payload.get("model"), dict) else {}
+        model_stats = model.get("stats") if isinstance(model.get("stats"), dict) else {}
+        for source in (payload, payload.get("stats"), model, model_stats):
+            if not isinstance(source, dict):
+                continue
+            for key in _POP_KEYS:
+                value = source.get(key)
+                if isinstance(value, (int, float)):
+                    seen[key] = max(seen.get(key, 0), value)
+    return sum(seen.values())
+
+
 # ---------------------------------------------------------------- matching
 
 def _matches(prompt_lower, trigger):
@@ -150,14 +208,18 @@ def _matches(prompt_lower, trigger):
 # ---------------------------------------------------------------- graph
 
 def _link(value):
-    """Return (source_node_id, slot) for an API-format link, else None."""
+    """Return (source_node_id, slot) for an API-format link, else None.
+
+    A widget value that happens to be a list (e.g. the Manager's ``loras``
+    list of dicts) is NOT a link: only [id-or-name, int-slot] counts.
+    """
     if isinstance(value, (list, tuple)) and len(value) == 2 and isinstance(value[1], int):
         return str(value[0]), value[1]
     return None
 
 
 def _find_prompt_text(graph, node_id):
-    """Follow the conditioning chain consuming our outputs; collect its text."""
+    """Follow the conditioning chain consuming this node's outputs; collect text."""
     if not graph or node_id is None:
         return ""
     texts, seen = [], set()
@@ -214,109 +276,229 @@ def _find_source_model(graph, node_id):
         value = inputs.get("model")
 
 
-# ---------------------------------------------------------------- node
+# ---------------------------------------------------------------- library
 
-class AutoLoRA:
-    @classmethod
-    def INPUT_TYPES(cls):
-        return {
-            "required": {
-                "model": ("MODEL",),
-                "clip": ("CLIP",),
-            },
-            "optional": {
-                "prompt": (
-                    "STRING",
-                    {
-                        "multiline": True,
-                        "default": "",
-                        "tooltip": "Override: text to scan for trigger words. "
-                        "Leave empty to read the positive prompt from the graph.",
-                    },
-                ),
-                "strength": (
-                    "FLOAT",
-                    {"default": 1.0, "min": 0.0, "max": 2.0, "step": 0.05},
-                ),
-                "max_loras": ("INT", {"default": 6, "min": 1, "max": 20}),
-            },
-            "hidden": {"graph": "PROMPT", "node_id": "UNIQUE_ID"},
-        }
+def _widget_name(rel_path):
+    """Name form the Manager resolves: relative path, '/' separators, no ext."""
+    return os.path.splitext((rel_path or "").replace(os.sep, "/"))[0]
 
-    RETURN_TYPES = ("MODEL", "CLIP", "STRING", "STRING")
-    RETURN_NAMES = ("model", "clip", "loaded_loras", "trigger_words")
-    FUNCTION = "apply_loras"
-    CATEGORY = "loaders"
-    DESCRIPTION = "Load LoRAs automatically whose trigger words appear in the positive prompt."
 
-    def apply_loras(self, model, clip, prompt="", strength=1.0, max_loras=6,
-                    graph=None, node_id=None):
-        import folder_paths
-        import nodes
+def _iter_loras():
+    """Yield (rel_path, trigger_words, family, popularity) per LoRA with words."""
+    seen = set()
+    for root in folder_paths.get_folder_paths("loras"):
+        for dirpath, _dirs, files in os.walk(root):
+            for name in files:
+                if not name.lower().endswith(LORA_EXTS):
+                    continue
+                full = os.path.join(dirpath, name)
+                key = os.path.normcase(os.path.abspath(full))
+                if key in seen:
+                    continue
+                seen.add(key)
+                rel = os.path.relpath(full, root).replace(os.sep, "/")
+                words, base, payloads = _lora_metadata(full)
+                if not words:
+                    continue
+                yield rel, words, _base_family(base), _popularity(payloads)
 
-        text = (prompt or "").strip() or _find_prompt_text(graph or {}, node_id)
-        if not text:
-            LOG.warning("[AutoLoRA] No prompt text found - no LoRAs loaded.")
-            return (model, clip, "", "")
 
-        family = None
-        source = _find_source_model(graph or {}, node_id)
-        if source:
-            base = None
-            for key in ("checkpoints", "diffusion_models", "unet", "loras"):
-                try:
-                    path = folder_paths.get_full_path(key, source)
-                except Exception:
-                    path = None
-                if path:
-                    _words, base = _lora_metadata(path)
-                    break
-            family = _base_family(base or source)
+def _match_loras(graph, node_id):
+    """[(widget_name, hits, score)] for the best LoRA of each trigger word.
 
-        candidates = []
-        seen = set()
-        for root in folder_paths.get_folder_paths("loras"):
-            for dirpath, _dirs, files in os.walk(root):
-                for name in files:
-                    if not name.lower().endswith(LORA_EXTS):
-                        continue
-                    full = os.path.join(dirpath, name)
-                    rel = os.path.relpath(full, root).replace(os.sep, "/")
-                    if rel in seen:
-                        continue
-                    seen.add(rel)
-                    words, base = _lora_metadata(full)
-                    if not words:
-                        continue
-                    hits = [w for w in words if _matches(text.lower(), w)]
-                    if not hits:
-                        continue
-                    fam = _base_family(base)
-                    if family and fam and fam != family:
-                        continue
-                    candidates.append((len(hits), rel, fam, hits))
-
-        candidates.sort(key=lambda c: (-c[0], c[1]))
-        candidates = candidates[:max_loras]
-
-        loader = nodes.LoraLoader()
-        loaded, used = [], []
-        for _hits_count, rel, _fam, hits in candidates:
+    A trigger word can be covered by many LoRAs - only the most popular one
+    wins that word (mirrors how CivitAI presents the top hit for a search).
+    A LoRA covering several words still outranks single-word loRAs at the
+    top level: sorting is by hit count, then popularity, then name.
+    """
+    text = (_find_prompt_text(graph, node_id) or "").lower()
+    if not text:
+        return []
+    source = _find_source_model(graph, node_id)
+    family = None
+    if source:
+        base = None
+        for key in ("checkpoints", "diffusion_models", "unet", "loras"):
             try:
-                model, clip = loader.load_lora(model, clip, rel, strength, strength)
-                loaded.append("<lora:%s:%s>" % (os.path.splitext(rel)[0], strength))
-                used.extend(hits)
-            except Exception as exc:
-                LOG.warning("[AutoLoRA] skipped '%s' (incompatible?): %s", rel, exc)
+                path = folder_paths.get_full_path(key, source)
+            except Exception:
+                path = None
+            if path:
+                _words, base, _payloads = _lora_metadata(path)
+                break
+        family = _base_family(base or source)
 
-        LOG.info("[AutoLoRA] base=%s loaded=%s", family or "unknown", loaded or "[]")
-        return (
-            model,
-            clip,
-            " ".join(loaded),
-            ", ".join(dict.fromkeys(w for w in used)),
-        )
+    best_for_word = {}  # trigger word -> (score, rel)
+    scores = {}         # rel -> popularity
+    for rel, words, fam, score in _iter_loras():
+        if family and fam and fam != family:
+            continue
+        hits = [w for w in words if _matches(text, w)]
+        if not hits:
+            continue
+        scores[rel] = score
+        for word in hits:
+            prev = best_for_word.get(word)
+            if prev is None or (score, -len(rel)) > (prev[0], -len(prev[1])):
+                best_for_word[word] = (score, rel)
+
+    per_rel_hits = {}
+    for word, (score, rel) in best_for_word.items():
+        per_rel_hits[rel] = per_rel_hits.get(rel, 0) + 1
+    out = [(_widget_name(rel), hits, scores.get(rel, 0))
+           for rel, hits in per_rel_hits.items()]
+    out.sort(key=lambda m: (-m[1], -m[2], m[0]))
+    return out
 
 
-NODE_CLASS_MAPPINGS = {"AutoLoRA": AutoLoRA}
-NODE_DISPLAY_NAME_MAPPINGS = {"AutoLoRA": "Auto LoRA Loader"}
+# ---------------------------------------------------------------- filling
+
+def _fills_for_class(class_type):
+    """Return (has_loras, has_syntax) for classes that APPLY LoRAs, else None.
+
+    Capability-based detection: the class must return MODEL. Stackers,
+    cyclers and pools are skipped on purpose - filling them would apply
+    the same LoRAs twice through the loader they feed.
+    """
+    cls = comfy_nodes.NODE_CLASS_MAPPINGS.get(class_type)
+    if cls is None:
+        return None
+    if "MODEL" not in (getattr(cls, "RETURN_TYPES", None) or ()):
+        return None
+    try:
+        spec = cls.INPUT_TYPES()
+    except Exception:
+        return None
+    required = spec.get("required", {}) or {}
+    optional = spec.get("optional", {}) or {}
+    has_loras = "loras" in required or "loras" in optional
+    has_syntax = "lora_syntax" in required or "lora_syntax" in optional
+    if not (has_loras or has_syntax):
+        return None
+    return has_loras, has_syntax
+
+
+def fill_lora_manager_nodes(graph):
+    """Fill Manager loader nodes in a queued prompt graph, in place.
+
+    Returns {node_id: [entries]} for the nodes that were filled. Rules:
+      - the list is replaced only when triggers matched - without matches a
+        user-configured list survives;
+      - strengths of same-name entries from the previous list are preserved,
+        so tuned strengths survive repeated queues;
+      - linked inputs are never touched - wiring wins over auto-fill.
+    """
+    fills = {}
+    for nid, node in graph.items():
+        accept = _fills_for_class(node.get("class_type", ""))
+        if not accept:
+            continue
+        has_loras, has_syntax = accept
+        inputs = node.setdefault("inputs", {})
+        need_loras = has_loras and _link(inputs.get("loras")) is None
+        need_syntax = has_syntax and _link(inputs.get("lora_syntax")) is None
+        if not (need_loras or need_syntax):
+            continue
+
+        matches = _match_loras(graph, nid)
+        if not matches:
+            continue
+
+        old_strengths = {}
+        old = inputs.get("loras")
+        if isinstance(old, list):
+            for entry in old:
+                if isinstance(entry, dict) and entry.get("name"):
+                    key = _widget_name(entry["name"])
+                    strength = entry.get("strength", 1.0)
+                    old_strengths[key] = (strength, entry.get("clipStrength", strength))
+
+        names = [name for name, _hits, _score in matches]
+        entries = []
+        for name in names:
+            strength, clip_strength = old_strengths.get(name, (1.0, 1.0))
+            entries.append({
+                "name": name,
+                "strength": strength,
+                "clipStrength": clip_strength,
+                "active": True,
+                "locked": False,
+                "expanded": False,
+                "lbw": None,
+            })
+        if need_loras:
+            inputs["loras"] = entries
+        if need_syntax:
+            inputs["lora_syntax"] = " ".join(
+                "<lora:%s:%s>" % (n, old_strengths.get(n, (1.0, 1.0))[0]) for n in names)
+        fills[nid] = entries
+        LOG.info("[AutoLoRA] filled node %s (%s) with %s", nid,
+                 node.get("class_type", "?"), names)
+    return fills
+
+
+# ---------------------------------------------------------------- server
+
+_last_fills = OrderedDict()  # prompt_id -> fills, newest last
+
+
+def _remember(prompt_id, fills):
+    if not prompt_id:
+        return
+    _last_fills[prompt_id] = fills
+    while len(_last_fills) > _STATE_MAX:
+        _last_fills.popitem(last=False)
+
+
+async def auto_fill_middleware(request, handler):
+    """Rewrite POST /prompt so Manager loader nodes arrive pre-filled."""
+    if request.method == "POST" and request.path.rstrip("/").endswith("/prompt"):
+        try:
+            body = await request.json()
+            graph = body.get("prompt") if isinstance(body, dict) else None
+            if isinstance(graph, dict):
+                fills = fill_lora_manager_nodes(graph)
+                if fills:
+                    _remember(str(body.get("prompt_id") or ""), fills)
+                    request._read_bytes = json.dumps(body).encode("utf-8")
+        except Exception as exc:  # never break queueing over auto-fill
+            LOG.warning("[AutoLoRA] auto-fill skipped: %s", exc)
+    return await handler(request)
+
+
+_web = None
+
+
+async def _state_handler(request):
+    fills = _last_fills.get(request.query.get("prompt_id", ""), {})
+    return _web.json_response({"fills": fills})
+
+
+def _install():
+    """Register middleware + UI-mirror endpoint on the ComfyUI server.
+
+    main.py imports custom nodes (line ~611) before starting the web server
+    (setup ~line 657), so the app exists but has not started yet - adding a
+    middleware at this point is still allowed.
+    """
+    global _web
+    try:
+        from server import PromptServer
+        from aiohttp import web
+    except Exception:
+        return  # not running inside ComfyUI (unit test)
+    _web = web
+    app = getattr(PromptServer.instance, "app", None)
+    if app is None:
+        LOG.warning("[AutoLoRA] server app not available, auto-fill disabled")
+        return
+    try:
+        app.middlewares.append(auto_fill_middleware)
+        for prefix in ("/auto_lora", "/api/auto_lora"):
+            app.router.add_get(prefix + "/state", _state_handler)
+        LOG.info("[AutoLoRA] auto-fill middleware installed")
+    except Exception as exc:
+        LOG.warning("[AutoLoRA] could not install middleware: %s", exc)
+
+
+_install()

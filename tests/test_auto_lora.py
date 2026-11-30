@@ -1,101 +1,194 @@
-import json, os, struct, sys, tempfile, types
+"""Self-contained smoke test for the auto-fill middleware logic.
+
+Simulates the ComfyUI environment inline: a temp LoRA library with Lora
+Manager sidecars, stub folder_paths/nodes modules and an API-format graph
+with Manager-like loader classes. Run: python tests/test_auto_lora.py
+"""
+
+import json
+import os
+import struct
+import sys
+import tempfile
+import types
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, REPO)
 
-tmp = tempfile.mkdtemp(prefix="autolora_test_")
-loras = os.path.join(tmp, "loras")
-checkpoints = os.path.join(tmp, "checkpoints")
-os.makedirs(os.path.join(loras, "styles"))
-os.makedirs(checkpoints)
 
-def touch(p):
-    with open(p, "wb") as f:
-        f.write(b"\x00" * 16)
+# ---------------------------------------------------------------- fixtures
 
-def sidecar(model_path, data):
-    with open(os.path.splitext(model_path)[0] + ".metadata.json", "w", encoding="utf-8") as f:
-        json.dump(data, f)
+def make_library(root):
+    loras = os.path.join(root, "loras")
+    os.makedirs(os.path.join(loras, "styles"))
 
-def st_file(path, meta):
-    header = json.dumps({"__metadata__": meta}).encode("utf-8")
-    with open(path, "wb") as f:
-        f.write(struct.pack("<Q", len(header)))
-        f.write(header)
+    def touch(path):
+        with open(path, "wb") as fh:
+            fh.write(b"\x00")
 
-# 1) manager-managed SDXL lora, two hits -> must load
-a = os.path.join(loras, "styles", "style_a.safetensors"); touch(a)
-sidecar(a, {"base_model": "SDXL 1.0", "civitai": {"trainedWords": ["astral", "cinematic", "old money"]}})
+    # sidecar-managed LoRA, SDXL family, no popularity stats
+    a = os.path.join(loras, "styles", "style_a.safetensors")
+    touch(a)
+    with open(os.path.splitext(a)[0] + ".metadata.json", "w", encoding="utf-8") as fh:
+        json.dump({"base_model": "SDXL 1.0",
+                   "civitai": {"trainedWords": ["astral", "cinematic", "old money"]}}, fh)
 
-# 2) flux lora whose trigger IS in the prompt -> must be filtered by base model
-m = os.path.join(loras, "mismatch_flux.safetensors"); touch(m)
-sidecar(m, {"base_model": "Flux.1 D", "civitai": {"trainedWords": ["fluxstyle"]}})
+    # same trigger words, same family, big CivitAI stats -> must win every word
+    b = os.path.join(loras, "styles", "style_b.safetensors")
+    touch(b)
+    with open(os.path.splitext(b)[0] + ".metadata.json", "w", encoding="utf-8") as fh:
+        json.dump({"base_model": "Illustrious",
+                   "civitai": {"trainedWords": ["astral", "cinematic", "old money"],
+                               "model": {"stats": {"favCount": 9000,
+                                                   "downloadCount": 40000,
+                                                   "imgCount": 1200}}}}, fh)
 
-# 3) unmanaged lora, header-only, unknown base -> must load (try pass), rarest tag trigger
-u = os.path.join(loras, "unknown_hdr.safetensors")
-st_file(u, {"ss_tag_frequency": json.dumps({"img": {"sky": 100, "lunaria": 2}})})
+    # wrong family (Flux) - must never be considered for an SDXL chain
+    f = os.path.join(loras, "mismatch_flux.safetensors")
+    touch(f)
+    with open(os.path.splitext(f)[0] + ".metadata.json", "w", encoding="utf-8") as fh:
+        json.dump({"base_model": "Flux.1 D", "civitai": {"trainedWords": ["astral"]}}, fh)
 
-# 4) no trigger hit -> must not load
-n = os.path.join(loras, "nohit.safetensors"); touch(n)
-sidecar(n, {"base_model": "SDXL 1.0", "civitai": {"trainedWords": ["unrelated"]}})
+    # header-only LoRA: real safetensors header, trained_words=lunaria
+    u = os.path.join(loras, "unknown_hdr.safetensors")
+    header = json.dumps({"__metadata__": {"trained_words": "lunaria"}}).encode("utf-8")
+    with open(u, "wb") as fh:
+        fh.write(struct.pack("<Q", len(header)))
+        fh.write(header)
 
-# checkpoint with manager sidecar
-ck = os.path.join(checkpoints, "illustriousXL.safetensors"); touch(ck)
-sidecar(ck, {"base_model": "Illustrious"})
+    ckpts = os.path.join(root, "checkpoints")
+    os.makedirs(ckpts, exist_ok=True)
+    touch(os.path.join(ckpts, "illustriousXL.safetensors"))
+    return loras, ckpts
 
-# --- fake comfy modules ---
-fp = types.ModuleType("folder_paths")
-fp.get_folder_paths = lambda key: [loras] if key == "loras" else [checkpoints]
-def _full(key, name):
-    base = loras if key == "loras" else checkpoints
-    p = os.path.join(base, name)
-    return p if os.path.exists(p) else None
-fp.get_full_path = _full
-sys.modules["folder_paths"] = fp
 
-calls = []
-nd = types.ModuleType("nodes")
-class FakeLoraLoader:
-    def load_lora(self, model, clip, lora_name, sm, sc):
-        calls.append(lora_name)
-        if "mismatch" in lora_name:
-            raise RuntimeError("shape mismatch")
-        return model, clip
-nd.LoraLoader = FakeLoraLoader
-sys.modules["nodes"] = nd
+# ---------------------------------------------------------------- stubs
 
-import logging; logging.basicConfig(level=logging.INFO)
-import auto_lora_loader as mod
+def install_stubs(loras, ckpts):
+    fp = types.ModuleType("folder_paths")
+    fp.get_folder_paths = lambda key: [loras] if key == "loras" else [ckpts]
 
-graph = {
-    "1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": "illustriousXL.safetensors"}},
-    "5": {"class_type": "CLIPTextEncode", "inputs": {"text": "masterpiece, Astral style, cinematic look, old money outfit, fluxstyle, lunaria", "clip": ["1", 1]}},
-    "9": {"class_type": "AutoLoRA", "inputs": {"model": ["1", 0], "clip": ["1", 1]}},
-    "10": {"class_type": "KSampler", "inputs": {"model": ["9", 0], "clip": ["9", 1], "positive": ["5", 0], "negative": ["5", 0]}},
-}
+    def get_full_path(key, name):
+        base = loras if key == "loras" else ckpts
+        path = os.path.join(base, name.replace("/", os.sep))
+        return path if os.path.isfile(path) else None
 
-# graph helpers
-t = mod._find_prompt_text(graph, "9")
-assert "Astral" in t, t
-ck_name = mod._find_source_model(graph, "9")
-assert ck_name == "illustriousXL.safetensors", ck_name
+    fp.get_full_path = get_full_path
+    fp.get_main_path = lambda: loras
+    sys.modules["folder_paths"] = fp
 
-model, clip, loaded, trig = mod.AutoLoRA().apply_loras("M", "C", graph=graph, node_id="9")
-print("LOADED:", loaded)
-print("TRIGGERS:", trig)
-assert "styles/style_a" in loaded, loaded
-assert "unknown_hdr" in loaded, loaded
-assert "mismatch_flux" not in loaded and "nohit" not in loaded, loaded
-assert "astral" in trig.lower() and "cinematic" in trig.lower() and "old money" in trig.lower()
-assert sorted(calls) == sorted(["styles/style_a.safetensors", "unknown_hdr.safetensors"]), calls
+    class FakeLoaderLM:            # stands in for "Lora Loader (LoraManager)"
+        RETURN_TYPES = ("MODEL", "CLIP", "STRING", "STRING")
+        @classmethod
+        def INPUT_TYPES(cls):
+            return {"required": {"model": ("MODEL",)},
+                    "optional": {"clip": ("CLIP",),
+                                 "loras": ("LORAS", {"default": []})}}
 
-# prompt override path
-model, clip, loaded2, trig2 = mod.AutoLoRA().apply_loras("M", "C", prompt="purely fluxstyle things", graph=graph, node_id="9")
-# flux lora matches the trigger but is filtered by base model -> nothing loads
-assert loaded2 == "", loaded2
-print("OVERRIDE:", loaded2)
+    class FakeTextLoaderLM:        # stands in for "LoRA Text Loader (LoraManager)"
+        RETURN_TYPES = ("MODEL", "CLIP", "STRING", "STRING")
+        @classmethod
+        def INPUT_TYPES(cls):
+            return {"required": {"model": ("MODEL",), "lora_syntax": ("STRING",)}}
 
-# no graph, no prompt -> passthrough
-model, clip, loaded3, _ = mod.AutoLoRA().apply_loras("M", "C")
-assert loaded3 == ""
-print("ALL ASSERTIONS PASSED")
+    class FakeStackerLM:           # must NOT be auto-filled (LORA_STACK output)
+        RETURN_TYPES = ("LORA_STACK", "STRING", "STRING")
+        @classmethod
+        def INPUT_TYPES(cls):
+            return {"required": {"loras": ("LORAS", {})}}
+
+    nd = types.ModuleType("nodes")
+    nd.NODE_CLASS_MAPPINGS = {
+        "Lora Loader (LoraManager)": FakeLoaderLM,
+        "LoRA Text Loader (LoraManager)": FakeTextLoaderLM,
+        "Lora Stacker (LoraManager)": FakeStackerLM,
+    }
+    sys.modules["nodes"] = nd
+
+
+# ---------------------------------------------------------------- graph
+
+def make_graph():
+    return {
+        "1": {"class_type": "CheckpointLoaderSimple",
+              "inputs": {"ckpt_name": "illustriousXL.safetensors"}},
+        "5": {"class_type": "CLIPTextEncode",
+              "inputs": {"text": "masterpiece, Astral style, cinematic look, "
+                                 "old money outfit, fluxstyle, lunaria",
+                         "clip": ["1", 1]}},
+        "9": {"class_type": "Lora Loader (LoraManager)",
+              "inputs": {"model": ["1", 0], "clip": ["1", 1],
+                         "loras": [{"name": "styles/style_b", "strength": 0.42,
+                                    "clipStrength": 0.35, "active": True},
+                                   {"name": "styles/style_a", "strength": 0.9,
+                                    "clipStrength": 0.9, "active": True}]}},
+        "11": {"class_type": "LoRA Text Loader (LoraManager)",
+               "inputs": {"model": ["9", 0], "lora_syntax": ""}},
+        "12": {"class_type": "Lora Stacker (LoraManager)", "inputs": {"loras": []}},
+        "10": {"class_type": "KSampler",
+               "inputs": {"model": ["9", 0], "clip": ["9", 1],
+                          "positive": ["5", 0], "negative": ["5", 0], "seed": 1}},
+        "13": {"class_type": "KSampler",
+               "inputs": {"model": ["11", 0], "clip": ["11", 1],
+                          "positive": ["5", 0], "negative": ["5", 0], "seed": 2}},
+    }
+
+
+# ---------------------------------------------------------------- run
+
+def main():
+    tmp = tempfile.mkdtemp(prefix="autolora_")
+    loras, ckpts = make_library(tmp)
+    install_stubs(loras, ckpts)
+    sys.path.insert(0, REPO)
+
+    import auto_lora_loader as m
+
+    graph = make_graph()
+    fills = m.fill_lora_manager_nodes(graph)
+
+    # both loader nodes filled, stacker untouched
+    assert set(fills) == {"9", "11"}, fills
+    assert graph["12"]["inputs"]["loras"] == []
+
+    e9 = graph["9"]["inputs"]["loras"]
+    names = [e["name"] for e in e9]
+    # popularity decides: style_b wins astral/cinematic/old money for style_a;
+    # unknown_hdr owns lunaria; mismatch_flux filtered by family.
+    assert names == ["styles/style_b", "unknown_hdr"], names
+    # tuned strengths from the previous list survive
+    assert e9[0]["strength"] == 0.42 and e9[0]["clipStrength"] == 0.35, e9[0]
+    assert e9[1]["strength"] == 1.0, e9[1]
+
+    assert graph["11"]["inputs"]["lora_syntax"] == \
+        "<lora:styles/style_b:1.0> <lora:unknown_hdr:1.0>", graph["11"]["inputs"]
+
+    # idempotent: a second queue keeps the same list and strengths
+    m.fill_lora_manager_nodes(graph)
+    assert [e["name"] for e in graph["9"]["inputs"]["loras"]] == names
+    assert graph["9"]["inputs"]["loras"][0]["strength"] == 0.42
+
+    # linked inputs are never overwritten
+    graph2 = make_graph()
+    graph2["9"]["inputs"]["loras"] = ["77", 0]
+    before = graph2["9"]["inputs"]["loras"]
+    m.fill_lora_manager_nodes(graph2)
+    assert graph2["9"]["inputs"]["loras"] == before
+
+    # no conditioning consumer -> no prompt text -> nothing filled
+    graph3 = make_graph()
+    del graph3["10"]
+    del graph3["13"]
+    fills3 = m.fill_lora_manager_nodes(graph3)
+    assert fills3 == {}, fills3
+    assert graph3["9"]["inputs"]["loras"][0]["name"] == "styles/style_b"
+
+    # prompt-less library sanity: helper-level popularity parsing
+    _w, _b, payloads = m._lora_metadata(os.path.join(loras, "styles", "style_b.safetensors"))
+    assert m._popularity(payloads) == 9000 + 40000 + 1200
+    assert m._popularity([{}]) == 0
+
+    print("ALL ASSERTIONS PASSED")
+
+
+if __name__ == "__main__":
+    main()
