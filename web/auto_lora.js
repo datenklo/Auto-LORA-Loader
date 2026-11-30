@@ -8,7 +8,23 @@
 //   2. mirrors applied fills back into the node widgets after a queue
 //      starts, so the graph visibly shows what was used.
 
-import { app, api } from "../../scripts/api.js";
+// Resolve the frontend singletons. Newer frontends (>= ~1.5x, verified on
+// 1.59.15) serve /scripts/*.js as EMPTY shim files: importing { app, api }
+// from them throws "does not provide an export named 'app'" and the whole
+// extension silently dies. They do bind the modules on window.comfyAPI, so
+// prefer that, fall back to the legacy import for older frontends.
+async function resolveFrontend() {
+  const g = window.comfyAPI;
+  if (g?.app?.app && g?.api?.api) return { app: g.app.app, api: g.api.api };
+  try {
+    const a = await import("../../scripts/app.js");
+    const p = await import("../../scripts/api.js");
+    if (a.app && p.api) return { app: a.app, api: p.api };
+  } catch (err) {
+    // empty shim modules import cleanly but export nothing; older ones throw
+  }
+  return null;
+}
 
 const ROW = 18;
 const PAD = 6;
@@ -25,6 +41,16 @@ function fitText(ctx, text, maxWidth) {
   return t + "…";
 }
 
+// Top-level await works in modules but trips CJS-style linters; an async
+// IIFE is legal everywhere the frontend might load this file.
+(async () => {
+const resolved = await resolveFrontend();
+if (!resolved) {
+  console.warn("[AutoLoRA] frontend app/api unreachable — extension disabled");
+  return;
+}
+const { app, api } = resolved;
+window.__autoLoraLoaded = "ok";
 app.registerExtension({
   name: "AutoLoRA.FillMirror",
 
@@ -106,7 +132,8 @@ app.registerExtension({
         const { fills } = await res.json();
         if (!fills) return;
         for (const [id, value] of Object.entries(fills)) {
-          const node = app.graph?.getNodeById?.(Number(id));
+          const graph = app.rootGraphOrUndefined || app.graph;
+          const node = graph?.getNodeById?.(Number(id));
           if (!node) continue;
           const isFilter = (node.comfyClass || node.type) === "AutoLoRA Trigger Words";
           const widget = (node.widgets || []).find((w) => w.name === (isFilter ? "words" : "loras"));
@@ -121,3 +148,4 @@ app.registerExtension({
     });
   },
 });
+})();
